@@ -357,8 +357,6 @@ function predictCompact(cfg = CFG) {
 }
 
 /* ---------------------------- socket sync an toàn cho Worker ---------------------------- */
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
 async function syncSocketSnapshot(cfg) {
   const s = S();
 
@@ -454,11 +452,19 @@ function remainSec(s) {
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj, null, 2), { status, headers: CORS });
 
+function normalizeRoute(rawPathname) {
+  let decoded = rawPathname || "/";
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {}
+  return decoded.replace(/\s+/g, "").replace(/\/+$/, "").toLowerCase() || "/";
+}
+
 export default {
   async fetch(request, env) {
     try {
       const url = new URL(request.url);
-      const pathname = url.pathname.replace(/\/+$/, "") || "/";
+      const pathname = normalizeRoute(url.pathname);
 
       if (request.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: CORS });
@@ -491,9 +497,13 @@ export default {
         });
       }
 
+      const isPredictRoute = ["/predict", "/dudoan", "/ba"].includes(pathname);
+      const isHistoryRoute = ["/history", "/lichsu"].includes(pathname);
+      const isStatsRoute = ["/thongkedungsai", "/thongke"].includes(pathname);
+
       const s = S();
 
-      if (["/predict", "/history", "/thongkedungsai"].includes(pathname)) {
+      if (isPredictRoute || isHistoryRoute || isStatsRoute) {
         try {
           await syncSocketSnapshot(cfg);
         } catch (err) {
@@ -501,7 +511,7 @@ export default {
         }
       }
 
-      if (pathname === "/predict") {
+      if (isPredictRoute) {
         const p = predictCompact(cfg);
         if (!p) {
           return json(
@@ -517,7 +527,7 @@ export default {
         return json(p);
       }
 
-      if (pathname === "/history") {
+      if (isHistoryRoute) {
         const limit = Math.min(2000, Math.max(1, Number(url.searchParams.get("limit") || 50)));
         const arr = histArr().slice(-limit).map(shape);
         return json({
@@ -534,7 +544,7 @@ export default {
         });
       }
 
-      if (pathname === "/thongkedungsai") {
+      if (isStatsRoute) {
         const list = s.logsDungSai.map((item, idx) => ({
           "#": idx + 1,
           phien: item.phien,
