@@ -24,12 +24,11 @@ const CORS = {
 };
 
 const S = () =>
-  (globalThis.__TX_V2 ??= {
-    ws: null,
-    connecting: null,
+  (globalThis.__TX_V3 ??= {
     token: null,
     tokenAt: 0,
-    info: null,
+    infoObj: null,
+    signature: "",
     hist: new Map(), // sid -> { sid, d1, d2, d3 }
     sid: null,
     rmT: 0,
@@ -47,9 +46,15 @@ const S = () =>
     logsDungSai: [], // [{ phien, du_doan, ket_qua, dung, trang_thai }]
   });
 
+function setErr(err) {
+  try {
+    S().lastErr = String(err?.message || err || "unknown error").slice(0, 240);
+  } catch {}
+}
+
 /* ----------------------------- md5 ----------------------------- */
 function md5(str) {
-  const utf8 = unescape(encodeURIComponent(str));
+  const utf8 = unescape(encodeURIComponent(String(str)));
   const bytes = [];
   for (let i = 0; i < utf8.length; i++) bytes.push(utf8.charCodeAt(i));
 
@@ -142,30 +147,44 @@ async function loginToken(cfg) {
     sessionId: "",
     timestamp: ts,
   };
-  const res = await fetch(cfg.API_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "User-Agent": "Mozilla/5.0",
-      Origin: "https://web.sunwin.bike",
-    },
-    body: JSON.stringify(body),
-  });
-  const txt = await res.text();
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  let res, txt;
+  try {
+    res = await fetch(cfg.API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+        Origin: "https://web.sunwin.bike",
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    txt = await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+
   let json;
   try {
     json = JSON.parse(txt);
   } catch {
     throw new Error("login: bad json " + txt.slice(0, 120));
   }
+
   const d = json && json.data;
   if (!d || !d.wsToken) {
     throw new Error("login fail: " + JSON.stringify(json).slice(0, 160));
   }
+
   const s = S();
   s.token = d.wsToken;
   s.tokenAt = Date.now();
-  s.info = { signature: d.signature, wsToken: d.wsToken };
+  s.infoObj = d.info ?? "";
+  s.signature = d.signature ?? "";
   return d;
 }
 
@@ -179,7 +198,10 @@ const resultOf = (d1, d2, d3) => {
 };
 
 function shape(r) {
-  const { d1, d2, d3, sid } = r;
+  const d1 = Number(r.d1);
+  const d2 = Number(r.d2);
+  const d3 = Number(r.d3);
+  const sid = Number(r.sid);
   const total = totalOf(d1, d2, d3);
   const res = resultOf(d1, d2, d3);
   return {
@@ -199,7 +221,7 @@ function histArr() {
 
 function evaluateRound(s, sid, d1, d2, d3) {
   const shaped = shape({ sid, d1, d2, d3 });
-  const actualTX = shaped.tai_xiu; // "TÀI" hoặc "XỈU"
+  const actualTX = shaped.tai_xiu;
   if (
     s.pendingPred &&
     Number(s.pendingPred.phien) === Number(sid) &&
@@ -221,13 +243,15 @@ function evaluateRound(s, sid, d1, d2, d3) {
   }
 }
 
-function ingest(o, keep = CFG.KEEP) {
+function ingest(o, cfg = CFG) {
+  if (!o || typeof o !== "object") return;
   const s = S();
   s.frames++;
   s.lastMsg = Date.now();
 
   if (Array.isArray(o.htr)) {
     for (const r of o.htr) {
+      if (!r || typeof r !== "object") continue;
       const sid = Number(r.sid);
       const d1 = Number(r.d1);
       const d2 = Number(r.d2);
@@ -238,9 +262,9 @@ function ingest(o, keep = CFG.KEEP) {
         evaluateRound(s, sid, d1, d2, d3);
       }
     }
-    if (s.hist.size > keep) {
+    if (s.hist.size > cfg.KEEP) {
       const keys = [...s.hist.keys()].sort((a, b) => a - b);
-      for (const k of keys.slice(0, s.hist.size - keep)) s.hist.delete(k);
+      for (const k of keys.slice(0, s.hist.size - cfg.KEEP)) s.hist.delete(k);
     }
   }
 
@@ -249,7 +273,7 @@ function ingest(o, keep = CFG.KEEP) {
     const d1 = Number(o.d1);
     const d2 = Number(o.d2);
     const d3 = Number(o.d3);
-    if (sid && !s.hist.has(sid)) {
+    if (sid && d1 && d2 && d3 && !s.hist.has(sid)) {
       s.hist.set(sid, { sid, d1, d2, d3 });
       evaluateRound(s, sid, d1, d2, d3);
     }
@@ -263,8 +287,7 @@ function ingest(o, keep = CFG.KEEP) {
   if (o.gS != null) s.gS = o.gS;
   if (o.gi) s.bets = o.gi;
 
-  // Cập nhật dự đoán cho phiên tiếp theo
-  const p = predictCompact(cfgGlobal);
+  const p = predictCompact(cfg);
   if (p && p.phien_tiep_theo) {
     s.pendingPred = {
       phien: p.phien_tiep_theo,
@@ -274,8 +297,6 @@ function ingest(o, keep = CFG.KEEP) {
 }
 
 /* --------------------------- predict (giữ nguyên thuật toán) --------------------------- */
-let cfgGlobal = CFG;
-
 function predict(cfg = CFG) {
   const arr = histArr();
   if (arr.length < 3) return null;
@@ -326,7 +347,7 @@ function predict(cfg = CFG) {
     phien_tiep_theo: arr[arr.length - 1].sid + 1,
     du_doan,
     do_tin_cay: Math.round(conf),
-    cau_: cau,
+    cau_,
     phien_hien_tai: s.sid || arr[arr.length - 1].sid + 1,
   };
 }
@@ -335,112 +356,93 @@ function predictCompact(cfg = CFG) {
   return predict(cfg);
 }
 
-/* ---------------------------- socket --------------------------- */
+/* ---------------------------- socket sync an toàn cho Worker ---------------------------- */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function connect(cfg) {
-  cfgGlobal = cfg;
+async function syncSocketSnapshot(cfg) {
   const s = S();
 
   if (!s.token || Date.now() - s.tokenAt > 9 * 60 * 1000) {
     await loginToken(cfg);
   }
 
-  const url = `${cfg.WS_URL}?token=${s.token}`;
-  const ws = new WebSocket(url);
-  s.ws = ws;
-
-  await new Promise((resolve, reject) => {
-    const to = setTimeout(() => reject(new Error("ws open timeout")), 9000);
-    ws.addEventListener("open", () => {
-      clearTimeout(to);
-      resolve();
-    });
-    ws.addEventListener("error", (e) => {
-      clearTimeout(to);
-      reject(new Error("ws error: " + (e?.message || "unknown")));
-    });
-  });
-
-  s.connected = true;
-  s.lastErr = null;
-
-  try {
-    ws.send(
-      JSON.stringify([
-        1,
-        "MiniGame",
-        cfg.USER,
-        cfg.PASS,
-        { info: s.info, signature: s.info?.signature, pid: 4 },
-      ])
-    );
-  } catch (e) {
-    s.lastErr = "send login: " + (e?.message || e);
+  if (typeof WebSocket === "undefined") {
+    throw new Error("WebSocket not available in runtime");
   }
 
-  const ask = () => {
-    try {
-      if (ws.readyState === 1) {
+  const wsUrl = `${cfg.WS_URL}?token=${encodeURIComponent(s.token)}`;
+  const ws = new WebSocket(wsUrl);
+
+  await new Promise((resolve) => {
+    let done = false;
+    let pollIv = null;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      s.connected = false;
+      clearTimeout(hardTimer);
+      clearInterval(pollIv);
+      try {
+        ws.close();
+      } catch {}
+      resolve();
+    };
+
+    const hardTimer = setTimeout(finish, 5500);
+
+    ws.addEventListener("open", () => {
+      s.connected = true;
+      try {
+        const infoField =
+          typeof s.infoObj === "string" ? s.infoObj : JSON.stringify(s.infoObj || {});
+        ws.send(
+          JSON.stringify([
+            1,
+            "MiniGame",
+            cfg.USER,
+            cfg.PASS,
+            { info: infoField, signature: s.signature || "", pid: cfg.PLATFORM_ID },
+          ])
+        );
         ws.send(JSON.stringify([6, "MiniGame", "taixiuPlugin", { cmd: 1005 }]));
         s.polls++;
+      } catch (e) {
+        setErr("ws send: " + (e?.message || e));
       }
-    } catch {}
-  };
-  setTimeout(ask, 700);
-  const iv = setInterval(ask, 4000);
 
-  ws.addEventListener("message", (ev) => {
-    let j;
-    try {
-      j = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
-    } catch {
-      return;
-    }
-    const o = j && j[1];
-    if (o && typeof o === "object") ingest(o, cfg.KEEP);
-  });
-
-  const dead = () => {
-    s.connected = false;
-    try {
-      clearInterval(iv);
-    } catch {}
-    setTimeout(() => {
-      connect(cfg).catch((e) => {
-        S().lastErr = "reconnect: " + (e?.message || e);
-      });
-    }, 3000);
-  };
-  ws.addEventListener("close", dead);
-  ws.addEventListener("error", () => {
-    S().lastErr = "ws runtime error";
-  });
-
-  return true;
-}
-
-async function ensureConnected(cfg) {
-  cfgGlobal = cfg;
-  const s = S();
-  if (s.ws && s.connected && s.ws.readyState === 1) {
-    // Gửi lệnh xin dữ liệu mới nếu gọi endpoint realtime
-    try {
-      s.ws.send(JSON.stringify([6, "MiniGame", "taixiuPlugin", { cmd: 1005 }]));
-      s.polls++;
-    } catch {}
-    return true;
-  }
-  if (s.connecting) return s.connecting;
-  s.connecting = connect(cfg)
-    .catch((e) => {
-      s.lastErr = String(e?.message || e);
-      return false;
-    })
-    .finally(() => {
-      s.connecting = null;
+      pollIv = setInterval(() => {
+        try {
+          if (ws.readyState === 1) {
+            ws.send(JSON.stringify([6, "MiniGame", "taixiuPlugin", { cmd: 1005 }]));
+            s.polls++;
+          }
+        } catch {}
+      }, 1500);
     });
-  return s.connecting;
+
+    ws.addEventListener("message", (ev) => {
+      try {
+        const raw = typeof ev.data === "string" ? ev.data : String(ev.data || "");
+        const j = JSON.parse(raw);
+        if (Array.isArray(j) && j[1] && typeof j[1] === "object") {
+          ingest(j[1], cfg);
+          if (Array.isArray(j[1].htr) && j[1].htr.length > 0) {
+            setTimeout(finish, 350);
+          }
+        }
+      } catch {}
+    });
+
+    ws.addEventListener("error", (ev) => {
+      setErr("ws error: " + (ev?.message || "connection failed"));
+      finish();
+    });
+
+    ws.addEventListener("close", () => {
+      finish();
+    });
+  });
 }
 
 function remainSec(s) {
@@ -454,116 +456,125 @@ const json = (obj, status = 200) =>
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    try {
+      const url = new URL(request.url);
+      const pathname = url.pathname.replace(/\/+$/, "") || "/";
 
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS });
-    }
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: CORS });
+      }
 
-    const cfg = {
-      ...CFG,
-      USER: (env && env.TX_USER) || url.searchParams.get("user") || CFG.USER,
-      PASS: (env && env.TX_PASS) || url.searchParams.get("pass") || CFG.PASS,
-      BRAND: (env && env.TX_BRAND) || CFG.BRAND,
-      PLATFORM_ID: Number((env && env.TX_PID) || CFG.PLATFORM_ID),
-      KEEP: Math.max(100, Number((env && env.TX_KEEP) || CFG.KEEP)),
-      OWNER: (env && env.TX_OWNER) || CFG.OWNER,
-      GAME: (env && env.TX_GAME) || CFG.GAME,
-    };
-    cfgGlobal = cfg;
+      const cfg = {
+        ...CFG,
+        USER: (env && env.TX_USER) || url.searchParams.get("user") || CFG.USER,
+        PASS: (env && env.TX_PASS) || url.searchParams.get("pass") || CFG.PASS,
+        BRAND: (env && env.TX_BRAND) || CFG.BRAND,
+        PLATFORM_ID: Number((env && env.TX_PID) || CFG.PLATFORM_ID),
+        KEEP: Math.max(100, Number((env && env.TX_KEEP) || CFG.KEEP)),
+        OWNER: (env && env.TX_OWNER) || CFG.OWNER,
+        GAME: (env && env.TX_GAME) || CFG.GAME,
+      };
 
-    const qt = url.searchParams.get("token");
-    if (qt) {
+      const qt = url.searchParams.get("token");
+      if (qt) {
+        const s = S();
+        s.token = qt;
+        s.tokenAt = Date.now();
+      }
+
+      if (pathname === "/") {
+        return json({
+          owner: cfg.OWNER,
+          game: cfg.GAME,
+          ok: true,
+          endpoints: ["/predict", "/history", "/thongkedungsai"],
+        });
+      }
+
       const s = S();
-      s.token = qt;
-      s.tokenAt = Date.now();
-      s.info = { signature: "", wsToken: qt };
-    }
 
-    if (pathname === "/") {
-      return json({
-        owner: cfg.OWNER,
-        game: cfg.GAME,
-        ok: true,
-        endpoints: ["/predict", "/history", "/thongkedungsai"],
-      });
-    }
-
-    const s = S();
-    await ensureConnected(cfg);
-
-    if (s.hist.size === 0) {
-      const t0 = Date.now();
-      while (s.hist.size === 0 && Date.now() - t0 < 7000) {
-        await sleep(250);
+      if (["/predict", "/history", "/thongkedungsai"].includes(pathname)) {
+        try {
+          await syncSocketSnapshot(cfg);
+        } catch (err) {
+          setErr(err);
+        }
       }
-    } else if (pathname === "/history") {
-      // Đợi nhẹ ~600ms để socket kịp nhận gói mới nhất cho /history realtime
-      await sleep(600);
-    }
 
-    if (pathname === "/predict") {
-      const p = predictCompact(cfg);
-      if (!p) {
-        return json(
-          {
-            owner: cfg.OWNER,
-            game: cfg.GAME,
-            ok: false,
-            error: "chưa đủ dữ liệu, thử lại sau 2-3s",
-          },
-          503
-        );
+      if (pathname === "/predict") {
+        const p = predictCompact(cfg);
+        if (!p) {
+          return json(
+            {
+              owner: cfg.OWNER,
+              game: cfg.GAME,
+              ok: false,
+              error: s.lastErr || "chưa đủ dữ liệu, thử lại sau 2-3s",
+            },
+            503
+          );
+        }
+        return json(p);
       }
-      return json(p);
+
+      if (pathname === "/history") {
+        const limit = Math.min(2000, Math.max(1, Number(url.searchParams.get("limit") || 50)));
+        const arr = histArr().slice(-limit).map(shape);
+        return json({
+          owner: cfg.OWNER,
+          game: cfg.GAME,
+          ok: true,
+          realtime: true,
+          cap_nhat_luc: new Date().toISOString(),
+          phien_hien_tai: s.sid,
+          giay_con_lai: remainSec(s),
+          tong_ky: arr.length,
+          history: arr,
+          last_err: s.lastErr,
+        });
+      }
+
+      if (pathname === "/thongkedungsai") {
+        const list = s.logsDungSai.map((item, idx) => ({
+          "#": idx + 1,
+          phien: item.phien,
+          du_doan: item.du_doan,
+          ket_qua: item.ket_qua,
+          trang_thai: item.trang_thai,
+        }));
+        const win = s.logsDungSai.filter((x) => x.dung).length;
+        const loss = s.logsDungSai.filter((x) => !x.dung).length;
+
+        return json({
+          owner: cfg.OWNER,
+          game: cfg.GAME,
+          ok: true,
+          win,
+          loss,
+          data: list,
+          last_err: s.lastErr,
+        });
+      }
+
+      return json(
+        {
+          owner: cfg.OWNER,
+          game: cfg.GAME,
+          ok: false,
+          error: "not found",
+        },
+        404
+      );
+    } catch (err) {
+      return json(
+        {
+          owner: CFG.OWNER,
+          game: CFG.GAME,
+          ok: false,
+          error: String(err?.message || err || "internal error"),
+        },
+        500
+      );
     }
-
-    if (pathname === "/history") {
-      const limit = Math.min(2000, Math.max(1, Number(url.searchParams.get("limit") || 50)));
-      const arr = histArr().slice(-limit).map(shape);
-      return json({
-        owner: cfg.OWNER,
-        game: cfg.GAME,
-        ok: true,
-        realtime: true,
-        cap_nhat_luc: new Date().toISOString(),
-        phien_hien_tai: s.sid,
-        giay_con_lai: remainSec(s),
-        tong_ky: arr.length,
-        history: arr,
-      });
-    }
-
-    if (pathname === "/thongkedungsai") {
-      const list = s.logsDungSai.map((item, idx) => ({
-        "#": idx + 1,
-        phien: item.phien,
-        du_doan: item.du_doan,
-        ket_qua: item.ket_qua,
-        trang_thai: item.trang_thai,
-      }));
-      const win = s.logsDungSai.filter((x) => x.dung).length;
-      const loss = s.logsDungSai.filter((x) => !x.dung).length;
-
-      return json({
-        owner: cfg.OWNER,
-        game: cfg.GAME,
-        ok: true,
-        win,
-        loss,
-        data: list,
-      });
-    }
-
-    return json(
-      {
-        owner: cfg.OWNER,
-        game: cfg.GAME,
-        ok: false,
-        error: "not found",
-      },
-      404
-    );
   },
 };
